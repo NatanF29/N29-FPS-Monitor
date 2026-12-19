@@ -15,14 +15,14 @@ import keyboard
 try:
     from .config import AppConfig
     from .fps_reader import FpsReader, FpsSnapshot
-    from .metrics import HardwareSnapshot, MetricsCollector
+    from .metrics import HardwareSnapshot, MetricsCollector, ensure_pawnio_if_needed, is_admin, is_pawnio_installed
     from .overlay import OverlayWindow
     from .settings_ui import SettingsWindow
     from .tray import TrayManager
 except ImportError:
     from config import AppConfig
     from fps_reader import FpsReader, FpsSnapshot
-    from metrics import HardwareSnapshot, MetricsCollector
+    from metrics import HardwareSnapshot, MetricsCollector, ensure_pawnio_if_needed, is_admin, is_pawnio_installed
     from overlay import OverlayWindow
     from settings_ui import SettingsWindow
     from tray import TrayManager
@@ -79,6 +79,7 @@ class N29Application:
         self._shutting_down = False
         self._registered_hotkey: Any = None
 
+        ensure_pawnio_if_needed()
         self._collector = MetricsCollector()
         self._fps_reader = FpsReader()
         self._fps_reader.start()
@@ -93,6 +94,8 @@ class N29Application:
             root=self._root,
             config=self._config,
             presentmon_available=self._fps_reader.is_available,
+            admin_active=is_admin(),
+            pawnio_active=is_pawnio_installed(),
             on_config_changed=self._on_config_changed,
             on_toggle_overlay=self.toggle_overlay,
             on_hotkey_changed=self._register_hotkey,
@@ -171,10 +174,15 @@ class N29Application:
             interval_sec = max(0.25, self._config.update_interval_ms / 1000.0)
             self._stop_event.wait(interval_sec)
 
-    def start(self) -> None:
+    def start(self, open_settings: bool = False, show_overlay: bool = False) -> None:
         """Inicia tray, atalho global, coleta assíncrona e loop principal Tk."""
         self._register_hotkey(self._config.hotkey)
         self._tray.start()
+
+        if show_overlay:
+            self._overlay.show()
+        if open_settings:
+            self._root.after(100, self._settings_ui.show)
 
         self._poll_thread = threading.Thread(
             target=self._polling_loop,
@@ -230,9 +238,10 @@ def main() -> None:
             pass
         sys.exit(0)
 
+    show_on_start = "--show" in sys.argv
     app = N29Application()
     try:
-        app.start()
+        app.start(open_settings=show_on_start, show_overlay=show_on_start)
     finally:
         app.shutdown()
         lock.release()

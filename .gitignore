@@ -7,3 +7,4 @@ __pycache__/
 config.json
 .pytest_cache/
 *.log
+bin/*.exe

@@ -118,21 +118,28 @@ class FpsReader:
         self._process: subprocess.Popen[str] | None = None
         self._window = FrameWindow()
         self._current_pid: int | None = None
+        self._last_pid_check = 0.0
         self._exe_path: Path | None = find_presentmon_exe()
+        self._access_denied = False
 
     @property
     def is_available(self) -> bool:
-        """Indica se o executável PresentMon.exe está disponível em bin/."""
+        """Indica se o executável PresentMon.exe está disponível."""
         return self._exe_path is not None and self._exe_path.is_file()
 
+    @property
+    def access_denied(self) -> bool:
+        return self._access_denied
+
     def start(self) -> None:
-        """Inicia leitura assíncrona caso bin/PresentMon.exe exista."""
+        """Inicia leitura assíncrona caso PresentMon.exe exista."""
         self._exe_path = find_presentmon_exe()
         if not self.is_available:
             return
         if self._thread is not None and self._thread.is_alive():
             return
 
+        self._access_denied = False
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._reader_loop,
@@ -141,18 +148,40 @@ class FpsReader:
         )
         self._thread.start()
 
+    def _refresh_foreground_pid_locked(self, now: float) -> None:
+        if now - self._last_pid_check < 0.1:
+            return
+        self._last_pid_check = now
+        fg_pid = get_foreground_pid()
+        if fg_pid != self._current_pid:
+            self._current_pid = fg_pid
+            self._window.clear()
+
     def get_snapshot(self) -> FpsSnapshot:
         """Retorna snapshot atual de FPS, Frame Time e 1% Low."""
+        now = time.monotonic()
         with self._lock:
-            fg_pid = get_foreground_pid()
-            if fg_pid != self._current_pid:
-                self._current_pid = fg_pid
-                self._window.clear()
-            return self._window.compute(active_pid=self._current_pid)
+            self._last_pid_check = 0.0
+            self._refresh_foreground_pid_locked(now)
+            return self._window.compute(now=now, active_pid=self._current_pid)
 
     def _reader_loop(self) -> None:
         flag_profiles = [
-            ["--output_stdout", "--stop_existing_session"],
+            [
+                "--output_stdout",
+                "--no_console_stats",
+                "--session_name",
+                "N29PresentMon",
+                "--stop_existing_session",
+                "--v1_metrics",
+                "--no_track_input",
+                "--no_track_gpu",
+            ],
+            [
+                "--output_stdout",
+                "--no_console_stats",
+                "--stop_existing_session",
+            ],
             ["--output_stdout"],
         ]
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -166,7 +195,7 @@ class FpsReader:
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     stdin=subprocess.DEVNULL,
                     text=True,
                     encoding="utf-8",
@@ -181,7 +210,17 @@ class FpsReader:
                 self._process = proc
 
             received_header = self._consume_stdout(proc)
+            stderr_text = ""
+            if not received_header and proc.stderr is not None:
+                try:
+                    stderr_text = proc.stderr.read() or ""
+                except Exception:
+                    pass
             self._terminate_process(proc)
+
+            if "access denied" in stderr_text.lower():
+                self._access_denied = True
+                break
 
             if received_header or self._stop_event.is_set():
                 break
@@ -226,10 +265,7 @@ class FpsReader:
 
             now = time.monotonic()
             with self._lock:
-                fg_pid = get_foreground_pid()
-                if fg_pid != self._current_pid:
-                    self._current_pid = fg_pid
-                    self._window.clear()
+                self._refresh_foreground_pid_locked(now)
                 if self._current_pid is not None and row_pid == self._current_pid:
                     self._window.add_frame(now, ft_ms)
 

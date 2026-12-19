@@ -91,26 +91,36 @@ class OverlayWindow:
         self._window.attributes("-topmost", True)
         self._window.resizable(False, False)
 
+        # Canvas posicionado com place() para evitar propagação de geometria para Toplevel
         self._canvas = tk.Canvas(
             self._window,
             highlightthickness=0,
             bd=0,
             relief="flat",
         )
-        self._canvas.pack(fill="both", expand=True)
+        self._canvas.place(x=0, y=0, width=10, height=10)
 
         self._visible = False
         self._destroyed = False
+        self._styles_applied = False
         self._last_hw = HardwareSnapshot()
         self._last_fps = FpsSnapshot()
         self._topmost_job: str | None = None
+        self._render_job: str | None = None
+        self._render_gen = 0
+
+        self._last_font_sizes: tuple[int, int] | None = None
+        self._last_alpha_state: tuple[bool, float, str] | None = None
+        self._last_canvas_size: tuple[int, int] | None = None
+        self._last_geometry: tuple[int, int, int, int] | None = None
+
         self._font = tkfont.Font(family="Consolas", size=14, weight="bold")
         self._compact_font = tkfont.Font(family="Segoe UI", size=12, weight="bold")
 
         # Garante HWND criado antes de aplicar estilos Win32
         self._window.update_idletasks()
-        self._apply_win32_styles()
-        self.apply_config(self._config)
+        self._apply_win32_styles(frame_changed=True)
+        self._sync_appearance_attributes()
 
         if self._config.start_visible:
             self.show()
@@ -135,7 +145,7 @@ class OverlayWindow:
         except Exception:
             return int(raw_id)
 
-    def _apply_win32_styles(self) -> None:
+    def _apply_win32_styles(self, frame_changed: bool = False) -> None:
         """Aplica WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW."""
         if self._destroyed:
             return
@@ -143,24 +153,21 @@ class OverlayWindow:
             user32 = ctypes.windll.user32
             hwnd = self._get_hwnd()
             style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            new_style = (
-                (style & ~WS_EX_APPWINDOW)
-                | WS_EX_TOPMOST
+            desired_bits = (
+                WS_EX_TOPMOST
                 | WS_EX_LAYERED
                 | WS_EX_TRANSPARENT
                 | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE
             )
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
-            user32.SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
+            new_style = (style & ~WS_EX_APPWINDOW) | desired_bits
+            if new_style != style or not self._styles_applied:
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+                flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                if frame_changed:
+                    flags |= SWP_FRAMECHANGED
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+                self._styles_applied = True
         except Exception:
             pass
 
@@ -169,7 +176,6 @@ class OverlayWindow:
             return
         if self._visible:
             try:
-                self._window.attributes("-topmost", True)
                 hwnd = self._get_hwnd()
                 ctypes.windll.user32.SetWindowPos(
                     hwnd,
@@ -197,9 +203,10 @@ class OverlayWindow:
         if self._destroyed:
             return
         self._visible = True
-        self._window.deiconify()
-        self._apply_win32_styles()
+        self._sync_appearance_attributes()
         self.render()
+        self._window.deiconify()
+        self._apply_win32_styles(frame_changed=False)
         if self._on_visibility_changed is not None:
             self._on_visibility_changed(True)
 
@@ -208,6 +215,12 @@ class OverlayWindow:
         if self._destroyed:
             return
         self._visible = False
+        if self._render_job is not None:
+            try:
+                self._window.after_cancel(self._render_job)
+            except Exception:
+                pass
+            self._render_job = None
         self._window.withdraw()
         if self._on_visibility_changed is not None:
             self._on_visibility_changed(False)
@@ -220,44 +233,65 @@ class OverlayWindow:
             self.show()
         return self._visible
 
-    def apply_config(self, config: AppConfig) -> None:
-        """Aplica configurações visuais ao vivo sem reiniciar."""
-        self._config = config
-        if self._destroyed:
-            return
+    def _sync_appearance_attributes(self) -> None:
+        """Atualiza fontes e transparência somente quando os valores realmente mudam."""
+        cfg = self._config
+        effective_size = max(8, int(round(cfg.font_size * cfg.overlay_scale)))
+        compact_size = max(8, effective_size - 1)
+        if self._last_font_sizes != (effective_size, compact_size):
+            self._font.configure(size=effective_size)
+            self._compact_font.configure(size=compact_size)
+            self._last_font_sizes = (effective_size, compact_size)
 
-        effective_size = max(8, int(round(config.font_size * config.overlay_scale)))
-        self._font.configure(size=effective_size)
-        self._compact_font.configure(size=max(8, effective_size - 1))
-
-        # Transparência de 0% (fundo totalmente invisível só com texto) até 100%
-        if config.bg_opacity <= 0.02:
+        transparent_mode = cfg.bg_opacity <= 0.02
+        if transparent_mode:
             key_bg = (
                 TRANSPARENT_KEY_DARK
-                if _hex_brightness(config.text_color) >= 80
+                if _hex_brightness(cfg.text_color) >= 80
                 else TRANSPARENT_KEY_LIGHT
             )
-            self._bg_draw_color = key_bg
-            self._window.configure(bg=key_bg)
-            self._canvas.configure(bg=key_bg)
-            try:
-                self._window.attributes("-alpha", 1.0)
-                self._window.attributes("-transparentcolor", key_bg)
-            except tk.TclError:
-                pass
+            alpha_state = (True, 1.0, key_bg)
         else:
-            self._bg_draw_color = config.bg_color
-            self._window.configure(bg=config.bg_color)
-            self._canvas.configure(bg=config.bg_color)
+            opacity = round(max(0.05, min(1.0, cfg.bg_opacity)), 2)
+            alpha_state = (False, opacity, cfg.bg_color)
+
+        if self._last_alpha_state != alpha_state:
+            prev_transparent = self._last_alpha_state[0] if self._last_alpha_state else None
+            is_trans, opacity_val, bg_col = alpha_state
+            self._window.configure(bg=bg_col)
+            self._canvas.configure(bg=bg_col)
             try:
-                self._window.attributes("-transparentcolor", "")
-                self._window.attributes("-alpha", max(0.05, min(1.0, config.bg_opacity)))
+                if is_trans:
+                    self._window.attributes("-alpha", 1.0)
+                    self._window.attributes("-transparentcolor", bg_col)
+                else:
+                    if prev_transparent is True or prev_transparent is None:
+                        self._window.attributes("-transparentcolor", "")
+                    self._window.attributes("-alpha", opacity_val)
             except tk.TclError:
                 pass
+            self._last_alpha_state = alpha_state
 
-        self.render()
-        if self._visible:
-            self._apply_win32_styles()
+    def _schedule_render(self) -> None:
+        """Agrupa redesenhos em idle para evitar flicker durante ajustes rápidos."""
+        if self._destroyed or not self._visible:
+            return
+        if self._render_job is not None:
+            return
+        self._render_job = self._window.after_idle(self._run_scheduled_render)
+
+    def _run_scheduled_render(self) -> None:
+        self._render_job = None
+        if not self._destroyed and self._visible:
+            self._sync_appearance_attributes()
+            self.render()
+
+    def apply_config(self, config: AppConfig) -> None:
+        """Aplica configurações visuais ao vivo sem reiniciar e sem causar flicker."""
+        self._config = config
+        if self._destroyed or not self._visible:
+            return
+        self._schedule_render()
 
     def update_metrics(self, hw: HardwareSnapshot, fps: FpsSnapshot) -> None:
         """Atualiza leituras atuais e redesenha o overlay."""
@@ -267,16 +301,20 @@ class OverlayWindow:
             self.render()
 
     def render(self) -> None:
-        """Redesenha o conteúdo conforme layout_mode e reposiciona automaticamente."""
+        """Redesenha o conteúdo sem apagar o frame anterior antes do novo estar pronto."""
         if self._destroyed:
             return
-        self._canvas.delete("all")
+
+        self._render_gen += 1
+        cur_tag = f"g{self._render_gen}"
+        prev_tag = f"g{self._render_gen - 1}"
 
         if self._config.layout_mode == "compact_bar":
-            width, height = self._render_compact_bar()
+            width, height = self._render_compact_bar(cur_tag)
         else:
-            width, height = self._render_list()
+            width, height = self._render_list(cur_tag)
 
+        self._canvas.delete(prev_tag)
         self._reposition(width, height)
 
     def _build_list_rows(self) -> list[tuple[str, str]]:
@@ -329,7 +367,12 @@ class OverlayWindow:
 
         return rows
 
-    def _render_list(self) -> tuple[int, int]:
+    def _set_canvas_size(self, win_w: int, win_h: int) -> None:
+        if self._last_canvas_size != (win_w, win_h):
+            self._canvas.place(x=0, y=0, width=win_w, height=win_h)
+            self._last_canvas_size = (win_w, win_h)
+
+    def _render_list(self, tag: str) -> tuple[int, int]:
         rows = self._build_list_rows()
         scale = self._config.overlay_scale
         pad_x = max(8, int(round(10 * scale)))
@@ -341,7 +384,7 @@ class OverlayWindow:
         win_w = max_text_w + pad_x * 2
         win_h = len(lines) * line_h + pad_y * 2
 
-        self._canvas.config(width=win_w, height=win_h)
+        self._set_canvas_size(win_w, win_h)
         color = self._config.text_color
         for idx, line in enumerate(lines):
             y = pad_y + idx * line_h
@@ -352,6 +395,7 @@ class OverlayWindow:
                 font=self._font,
                 fill=color,
                 anchor="nw",
+                tags=tag,
             )
 
         return win_w, win_h
@@ -404,7 +448,7 @@ class OverlayWindow:
 
         return segments
 
-    def _draw_vector_icon(self, kind: str, x: int, y_center: int, size: int, color: str) -> None:
+    def _draw_vector_icon(self, kind: str, x: int, y_center: int, size: int, color: str, tag: str) -> None:
         """Desenha ícones vetoriais minimalistas no Canvas (100% livres de glifos quebrados)."""
         s = max(10, size)
         top = y_center - s // 2
@@ -413,56 +457,55 @@ class OverlayWindow:
         lw = max(1, s // 8)
 
         if kind == "cpu":
-            # Microchip: quadrado interno + pinos curtos
             inset = max(2, s // 5)
             self._canvas.create_rectangle(
                 x + inset, top + inset, right - inset, bot - inset,
-                outline=color, width=lw,
+                outline=color, width=lw, tags=tag,
             )
             mid_y = (top + bot) // 2
             mid_x = (x + right) // 2
             for p in (mid_x - s // 5, mid_x + s // 5):
-                self._canvas.create_line(p, top, p, top + inset, fill=color, width=lw)
-                self._canvas.create_line(p, bot - inset, p, bot, fill=color, width=lw)
+                self._canvas.create_line(p, top, p, top + inset, fill=color, width=lw, tags=tag)
+                self._canvas.create_line(p, bot - inset, p, bot, fill=color, width=lw, tags=tag)
             for p in (mid_y - s // 5, mid_y + s // 5):
-                self._canvas.create_line(x, p, x + inset, p, fill=color, width=lw)
-                self._canvas.create_line(right - inset, p, right, p, fill=color, width=lw)
+                self._canvas.create_line(x, p, x + inset, p, fill=color, width=lw, tags=tag)
+                self._canvas.create_line(right - inset, p, right, p, fill=color, width=lw, tags=tag)
         elif kind == "gpu":
-            # Placa de vídeo minimalista: retângulo com cooler circular
             pad_v = max(1, s // 7)
             self._canvas.create_rectangle(
                 x, top + pad_v, right, bot - pad_v,
-                outline=color, width=lw,
+                outline=color, width=lw, tags=tag,
             )
             cx = x + s // 3 + 1
             cy = y_center
             r = max(2, s // 5)
-            self._canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=color, width=lw)
-            self._canvas.create_line(right - s // 4, top + pad_v + 2, right - s // 4, bot - pad_v - 2, fill=color, width=lw)
+            self._canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=color, width=lw, tags=tag)
+            self._canvas.create_line(
+                right - s // 4, top + pad_v + 2, right - s // 4, bot - pad_v - 2,
+                fill=color, width=lw, tags=tag,
+            )
         elif kind == "vram":
-            # Chip de memória empilhado
             pad_h = max(1, s // 8)
             self._canvas.create_rectangle(
                 x + pad_h, top + 1, right - pad_h, bot - 1,
-                outline=color, width=lw,
+                outline=color, width=lw, tags=tag,
             )
             self._canvas.create_line(
                 x + pad_h + 2, y_center, right - pad_h - 2, y_center,
-                fill=color, width=lw,
+                fill=color, width=lw, tags=tag,
             )
         elif kind == "ram":
-            # Módulo de RAM horizontal com entalhes inferiores
             pad_v = max(2, s // 5)
             self._canvas.create_rectangle(
                 x, top + pad_v, right, bot - pad_v,
-                outline=color, width=lw,
+                outline=color, width=lw, tags=tag,
             )
             notch_y = bot - pad_v
             for frac in (0.3, 0.55, 0.8):
                 nx = int(x + s * frac)
-                self._canvas.create_line(nx, notch_y, nx, notch_y + max(2, s // 6), fill=color, width=lw)
+                self._canvas.create_line(nx, notch_y, nx, notch_y + max(2, s // 6), fill=color, width=lw, tags=tag)
 
-    def _render_compact_bar(self) -> tuple[int, int]:
+    def _render_compact_bar(self, tag: str) -> tuple[int, int]:
         segments = self._build_compact_segments()
         scale = self._config.overlay_scale
         pad_x = max(8, int(round(12 * scale)))
@@ -487,7 +530,7 @@ class OverlayWindow:
             positions.append((icon_kind, text, seg_x))
         total_w += pad_x
 
-        self._canvas.config(width=total_w, height=win_h)
+        self._set_canvas_size(total_w, win_h)
         color = self._config.text_color
 
         for idx, (icon_kind, text, seg_x) in enumerate(positions):
@@ -500,11 +543,12 @@ class OverlayWindow:
                     win_h - pad_y - 1,
                     fill=color,
                     width=1,
+                    tags=tag,
                 )
 
             text_x = seg_x
             if icon_kind is not None:
-                self._draw_vector_icon(icon_kind, seg_x, y_center, icon_size, color)
+                self._draw_vector_icon(icon_kind, seg_x, y_center, icon_size, color, tag)
                 text_x += icon_size + icon_gap
 
             self._canvas.create_text(
@@ -514,6 +558,7 @@ class OverlayWindow:
                 font=self._compact_font,
                 fill=color,
                 anchor="w",
+                tags=tag,
             )
 
         return total_w, win_h
@@ -542,7 +587,10 @@ class OverlayWindow:
                 x = mx
                 y = my
 
-        self._window.geometry(f"{width}x{height}+{x}+{y}")
+        geom = (width, height, x, y)
+        if self._last_geometry != geom:
+            self._window.geometry(f"{width}x{height}+{x}+{y}")
+            self._last_geometry = geom
 
     def destroy(self) -> None:
         """Cancela callbacks pendentes e destrói a janela do overlay."""
@@ -556,6 +604,12 @@ class OverlayWindow:
             except Exception:
                 pass
             self._topmost_job = None
+        if self._render_job is not None:
+            try:
+                self._window.after_cancel(self._render_job)
+            except Exception:
+                pass
+            self._render_job = None
         try:
             self._window.destroy()
         except Exception:

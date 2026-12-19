@@ -3,13 +3,95 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import io
 import logging
+import os
+import subprocess
+import sys
+import tempfile
 import threading
+import urllib.request
+import winreg
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import psutil
+
+try:
+    from .config import get_app_dir, get_resource_path
+except ImportError:
+    from config import get_app_dir, get_resource_path
+
+
+PAWNIO_REG_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO"
+PAWNIO_DOWNLOAD_URL = "https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe"
+
+
+def is_admin() -> bool:
+    """Retorna True se o processo atual possui privilégios de Administrador."""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def is_pawnio_installed() -> bool:
+    """Verifica se o driver PawnIO está instalado no registro do Windows."""
+    try:
+        access_flags = winreg.KEY_READ
+        if sys.maxsize < 2**32:
+            access_flags |= winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, PAWNIO_REG_KEY, 0, access_flags):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_pawnio_if_needed() -> bool:
+    """Instala silenciosamente o driver PawnIO se faltar e o app estiver elevado."""
+    if is_pawnio_installed():
+        return True
+    if not is_admin():
+        return False
+
+    bundled_candidates = [
+        get_app_dir() / "bin" / "PawnIO_setup.exe",
+        get_resource_path("bin/PawnIO_setup.exe"),
+    ]
+    setup_path: Path | None = next((p for p in bundled_candidates if p.is_file()), None)
+    temp_file: Path | None = None
+
+    try:
+        if setup_path is None:
+            fd, tmp_name = tempfile.mkstemp(prefix="PawnIO_setup_", suffix=".exe")
+            temp_file = Path(tmp_name)
+            with os.fdopen(fd, "wb") as fh:  # type: ignore[name-defined]
+                with urllib.request.urlopen(PAWNIO_DOWNLOAD_URL, timeout=15) as resp:
+                    fh.write(resp.read())
+            setup_path = temp_file
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            [str(setup_path), "-install", "-silent"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+            creationflags=creationflags,
+            check=False,
+        )
+    except Exception:
+        pass
+    finally:
+        if temp_file is not None and temp_file.exists():
+            try:
+                temp_file.unlink()
+            except Exception:
+                pass
+
+    return is_pawnio_installed()
 
 
 @dataclass
@@ -69,8 +151,8 @@ class MetricsCollector:
     def _init_libre_hardware_monitor(self) -> None:
         """Inicializa LibreHardwareMonitorLib via pacote HardwareMonitor sem travar sem Admin."""
         try:
-            # Suprime aviso no stdout quando rodando sem privilégio de Administrador
             logging.getLogger("HardwareMonitor").setLevel(logging.ERROR)
+            logging.getLogger("PyHardwareMonitor").setLevel(logging.ERROR)
             with contextlib.redirect_stdout(io.StringIO()):
                 from HardwareMonitor.Hardware import Computer, HardwareType, SensorType
 
@@ -239,13 +321,11 @@ class MetricsCollector:
                 elif sname == "D3D Shared Memory Total":
                     d3d_shared_total_mb = val
             elif stype == "Data":
-                # Alguns drivers reportam VRAM em GB sob Data
                 if sname == "GPU Memory Used":
                     vram_used_mb = val * 1024.0
                 elif sname == "GPU Memory Total":
                     vram_total_mb = val * 1024.0
 
-        # Seleciona a melhor métrica de VRAM em GB
         used_mb = vram_used_mb
         if used_mb is None:
             used_mb = d3d_dedicated_mb if d3d_dedicated_mb is not None else d3d_shared_mb

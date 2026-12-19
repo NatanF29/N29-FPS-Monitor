@@ -7,6 +7,16 @@ if not exist "%PYTHON_EXE%" (
     set "PYTHON_EXE=python"
 )
 
+if not exist "bin\PresentMon.exe" (
+    echo [N29 FPS Monitor] Baixando Intel PresentMon oficial para bin\PresentMon.exe...
+    powershell -NoProfile -Command "Invoke-WebRequest -Uri 'https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-2.6.1-x64.exe' -OutFile 'bin\PresentMon.exe'"
+)
+
+if not exist "bin\PawnIO_setup.exe" (
+    echo [N29 FPS Monitor] Baixando PawnIO_setup.exe oficial para bin\PawnIO_setup.exe...
+    powershell -NoProfile -Command "Invoke-WebRequest -Uri 'https://github.com/namazso/PawnIO.Setup/releases/latest/download/PawnIO_setup.exe' -OutFile 'bin\PawnIO_setup.exe'"
+)
+
 echo [N29 FPS Monitor] Limpando builds anteriores...
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
@@ -18,10 +28,13 @@ echo [N29 FPS Monitor] Empacotando executavel portatil com PyInstaller...
     --clean ^
     --onefile ^
     --noconsole ^
+    --uac-admin ^
     --name "N29 FPS Monitor" ^
     --icon=assets/icon.ico ^
     --paths src ^
     --add-data "assets/icon.ico;assets" ^
+    --add-binary "bin/PresentMon.exe;bin" ^
+    --add-binary "bin/PawnIO_setup.exe;bin" ^
     --collect-all HardwareMonitor ^
     --collect-all pythonnet ^
     --collect-all clr_loader ^
