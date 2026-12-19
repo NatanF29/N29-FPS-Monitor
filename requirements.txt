@@ -1,0 +1,9 @@
+psutil>=6.0.0
+HardwareMonitor>=0.2.2
+nvidia-ml-py>=12.560.0
+wmi>=1.5.1
+customtkinter>=5.2.2
+pystray>=0.19.5
+Pillow>=10.4.0
+keyboard>=0.13.5
+pyinstaller>=6.10.0
